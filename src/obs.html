@@ -1,0 +1,36 @@
+<!doctype html><meta charset="utf-8"><title>Meowsic OBS</title>
+<style>
+body{margin:0;font:20px "Segoe UI",sans-serif;color:white}
+main{box-sizing:border-box;display:flex;align-items:center;gap:22px;width:620px;height:160px;padding:21px;background:linear-gradient(115deg,color-mix(in srgb,var(--accent) 40%,#12131a),#12131afb);border-radius:28px;border:1px solid #ffffff29;transition:opacity .25s}
+main.s1{background:linear-gradient(145deg,#ffffff63,#191925bd);border-radius:46px}
+main.s2{background:#20212999}main.s3{background:#101012;border-radius:6px}
+main.s4{height:96px;border-radius:16px;padding:12px;font-size:16px}
+section{flex:1;min-width:0}img{height:100%;aspect-ratio:1;object-fit:cover;border-radius:18px}
+b,span{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+b{font-size:1.33em}span{opacity:.77}small{float:right;margin-left:1em}
+div{background:#ffffff2a;border-radius:5px;height:6px;margin-top:13px;overflow:hidden}
+i{display:block;background:var(--accent);height:100%;transition:width .25s}
+</style>
+<main style="opacity:0"><img alt=""><section><b></b><small></small><span></span><div><i></i></div></section></main>
+<script>
+const el=q=>document.querySelector(q), box=el("main");
+let last;
+async function poll(){
+ try{
+ const s=await (await fetch("/state")).json();
+ box.className="s"+s.style;
+ box.style.setProperty("--accent",s.color);
+ el("b").textContent=s.title;
+ el("span").textContent=s.artist;
+ el("small").textContent=s.time;
+ el("i").style.width=s.progress+"%";
+ if(last!==s.cover){
+ last=s.cover;el("img").hidden=!last;
+ if(last)el("img").src="/cover?v="+encodeURIComponent(last);
+ }
+ box.style.opacity=s.hide?0:1;
+ }catch{box.style.opacity=0}
+ setTimeout(poll,400);
+}
+poll();
+</script>

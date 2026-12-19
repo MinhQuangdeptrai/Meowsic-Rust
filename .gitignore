@@ -1,0 +1,5 @@
+/target/
+/graphify-out/
+*.db
+*.db-*
+*.log

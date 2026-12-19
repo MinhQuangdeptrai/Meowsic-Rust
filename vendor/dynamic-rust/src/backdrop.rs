@@ -1,0 +1,501 @@
+use std::cell::RefCell;
+use std::sync::Mutex;
+use windows::core::{implement, Interface, GUID, HSTRING, PCWSTR};
+use windows::Foundation::Numerics::{Vector2, Vector3};
+use windows::Foundation::{IPropertyValue, PropertyValue};
+use windows::Graphics::Effects::{
+    IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectSource_Impl, IGraphicsEffect_Impl,
+};
+use windows::System::DispatcherQueueController;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionEffectSourceParameter, CompositionRoundedRectangleGeometry, Compositor,
+    ContainerVisual, SpriteVisual,
+};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::{CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation};
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
+use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
+use windows::Win32::System::WinRT::Graphics::Direct2D::{
+    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+};
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+};
+
+/// Native D2D1 Gaussian Blur effect bridged into Windows.UI.Composition (zero Win2D dependency!).
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct GaussianBlurEffect {
+    name: Mutex<HSTRING>,
+    blur_amount: f32,
+    source: IGraphicsEffectSource,
+}
+
+impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
+
+impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
+    fn Name(&self) -> windows::core::Result<HSTRING> {
+        Ok(self.name.lock().map(|g| g.clone()).unwrap_or_default())
+    }
+
+    fn SetName(&self, name: &HSTRING) -> windows::core::Result<()> {
+        if let Ok(mut g) = self.name.lock() {
+            *g = name.clone();
+        }
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
+    fn GetEffectId(&self) -> windows::core::Result<GUID> {
+        Ok(CLSID_D2D1GaussianBlur)
+    }
+
+    fn GetNamedPropertyMapping(
+        &self,
+        name: &PCWSTR,
+        index: *mut u32,
+        mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> windows::core::Result<()> {
+        let s = unsafe { name.to_string().unwrap_or_default() };
+        unsafe {
+            match s.as_str() {
+                "BlurAmount" => {
+                    *index = 0; // D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION
+                    *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+                    Ok(())
+                }
+                _ => Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_INVALIDARG,
+                )),
+            }
+        }
+    }
+
+    fn GetPropertyCount(&self) -> windows::core::Result<u32> {
+        Ok(3)
+    }
+
+    fn GetProperty(&self, index: u32) -> windows::core::Result<IPropertyValue> {
+        let insp = match index {
+            0 => PropertyValue::CreateSingle(self.blur_amount)?, // StandardDeviation (px)
+            1 => PropertyValue::CreateUInt32(1)?,                // Optimization: Balanced (required for crisp DWM HostBackdrop blur!)
+            2 => PropertyValue::CreateUInt32(1)?,                // BorderMode: Hard (clean edges!)
+            _ => {
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_INVALIDARG,
+                ))
+            }
+        };
+        insp.cast()
+    }
+
+    fn GetSource(&self, index: u32) -> windows::core::Result<IGraphicsEffectSource> {
+        if index == 0 {
+            Ok(self.source.clone())
+        } else {
+            Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_INVALIDARG,
+            ))
+        }
+    }
+
+    fn GetSourceCount(&self) -> windows::core::Result<u32> {
+        Ok(1)
+    }
+}
+
+/// Native D2D1 Saturation boost chained after GaussianBlur for luminous Apple-style Liquid Glass!
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct SaturationEffect {
+    name: Mutex<HSTRING>,
+    saturation: f32,
+    source: IGraphicsEffectSource,
+}
+
+impl IGraphicsEffectSource_Impl for SaturationEffect_Impl {}
+
+impl IGraphicsEffect_Impl for SaturationEffect_Impl {
+    fn Name(&self) -> windows::core::Result<HSTRING> {
+        Ok(self.name.lock().map(|g| g.clone()).unwrap_or_default())
+    }
+
+    fn SetName(&self, name: &HSTRING) -> windows::core::Result<()> {
+        if let Ok(mut g) = self.name.lock() {
+            *g = name.clone();
+        }
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
+    fn GetEffectId(&self) -> windows::core::Result<GUID> {
+        Ok(CLSID_D2D1Saturation)
+    }
+
+    fn GetNamedPropertyMapping(
+        &self,
+        _name: &PCWSTR,
+        _index: *mut u32,
+        _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> windows::core::Result<()> {
+        Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_INVALIDARG,
+        ))
+    }
+
+    fn GetPropertyCount(&self) -> windows::core::Result<u32> {
+        Ok(1)
+    }
+
+    fn GetProperty(&self, index: u32) -> windows::core::Result<IPropertyValue> {
+        if index == 0 {
+            PropertyValue::CreateSingle(self.saturation)?.cast()
+        } else {
+            Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_INVALIDARG,
+            ))
+        }
+    }
+
+    fn GetSource(&self, index: u32) -> windows::core::Result<IGraphicsEffectSource> {
+        if index == 0 {
+            Ok(self.source.clone())
+        } else {
+            Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_INVALIDARG,
+            ))
+        }
+    }
+
+    fn GetSourceCount(&self) -> windows::core::Result<u32> {
+        Ok(1)
+    }
+}
+
+thread_local! {
+    static DQ_CONTROLLER: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
+}
+
+fn ensure_thread_dispatcher_queue() -> Result<(), String> {
+    DQ_CONTROLLER.with(|cell| {
+        if cell.borrow().is_some() {
+            return Ok(());
+        }
+        let dq_opts = DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_NONE,
+        };
+        let controller = unsafe { CreateDispatcherQueueController(dq_opts) }
+            .map_err(|e| format!("CreateDispatcherQueueController failed: {e}"))?;
+        *cell.borrow_mut() = Some(controller);
+        Ok(())
+    })
+}
+
+/// Real-time DWM GPU Gaussian-blurred + saturation-boosted desktop backdrop strictly clipped
+/// to the morphing rounded capsule geometry, composited directly underneath our Direct2D swapchain.
+pub struct CompositionBackdrop {
+    compositor: Compositor,
+    _target: DesktopWindowTarget,
+    _root: ContainerVisual,
+    host_backdrop: windows::UI::Composition::CompositionBackdropBrush,
+    backdrop_visual: SpriteVisual,
+    clear_brush: windows::UI::Composition::CompositionEffectBrush,
+    frosted_brush: Option<windows::UI::Composition::CompositionEffectBrush>,
+    using_frosted: bool,
+    clip_geom: CompositionRoundedRectangleGeometry,
+    content_visual: SpriteVisual,
+    last_rect: (f32, f32, f32, f32, f32, f32),
+}
+
+impl Drop for CompositionBackdrop {
+    fn drop(&mut self) {
+        // Explicitly close the DesktopWindowTarget so recreating it after device_lost never hits
+        // DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED while WinRT refcounts unwind.
+        let _ = self._target.Close();
+        let _ = self.compositor.Close();
+    }
+}
+
+fn build_blur_brush(
+    compositor: &Compositor,
+    host_backdrop: &windows::UI::Composition::CompositionBackdropBrush,
+    blur_sigma: f32,
+    saturation: f32,
+) -> Result<windows::UI::Composition::CompositionEffectBrush, String> {
+    let src_param = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))
+        .map_err(|e| e.to_string())?;
+    let blur: IGraphicsEffectSource = GaussianBlurEffect {
+        name: Mutex::new(HSTRING::from("Blur")),
+        blur_amount: blur_sigma,
+        source: src_param.cast().map_err(|e| e.to_string())?,
+    }
+    .into();
+    let sat: IGraphicsEffect = SaturationEffect {
+        name: Mutex::new(HSTRING::from("Sat")),
+        saturation,
+        source: blur,
+    }
+    .into();
+
+    let effect_factory = compositor
+        .CreateEffectFactory(&sat)
+        .map_err(|e| format!("CreateEffectFactory failed: {e}"))?;
+    let effect_brush = effect_factory
+        .CreateBrush()
+        .map_err(|e| format!("CreateBrush failed: {e}"))?;
+    effect_brush
+        .SetSourceParameter(&HSTRING::from("backdrop"), host_backdrop)
+        .map_err(|e| e.to_string())?;
+    Ok(effect_brush)
+}
+
+impl CompositionBackdrop {
+    pub fn new(
+        hwnd: HWND,
+        swap_chain: &IDXGISwapChain1,
+        phys_w: u32,
+        phys_h: u32,
+    ) -> Result<Self, String> {
+        ensure_thread_dispatcher_queue()?;
+        unsafe {
+            let compositor =
+                Compositor::new().map_err(|e| format!("Compositor::new failed: {e}"))?;
+
+            let desktop_interop: ICompositorDesktopInterop = compositor
+                .cast()
+                .map_err(|e| format!("Cast ICompositorDesktopInterop failed: {e}"))?;
+            let target = desktop_interop
+                .CreateDesktopWindowTarget(hwnd, true)
+                .map_err(|e| format!("CreateDesktopWindowTarget failed: {e}"))?;
+
+            let root = compositor
+                .CreateContainerVisual()
+                .map_err(|e| format!("CreateContainerVisual failed: {e}"))?;
+            root.SetSize(Vector2 {
+                X: phys_w as f32,
+                Y: phys_h as f32,
+            })
+            .map_err(|e| e.to_string())?;
+            target.SetRoot(&root).map_err(|e| e.to_string())?;
+
+            // Layer 0 (Bottom): Real-time HostBackdrop with lazy frosted brush (saves a DWM GPU effect graph!)
+            let host_backdrop = compositor
+                .CreateHostBackdropBrush()
+                .map_err(|e| format!("CreateHostBackdropBrush failed: {e}"))?;
+            let clear_brush = build_blur_brush(&compositor, &host_backdrop, 5.5, 1.55)?;
+
+            let backdrop_visual = compositor
+                .CreateSpriteVisual()
+                .map_err(|e| e.to_string())?;
+            backdrop_visual
+                .SetBrush(&clear_brush)
+                .map_err(|e| e.to_string())?;
+
+            let clip_geom = compositor
+                .CreateRoundedRectangleGeometry()
+                .map_err(|e| e.to_string())?;
+            let clip = compositor
+                .CreateGeometricClipWithGeometry(&clip_geom)
+                .map_err(|e| e.to_string())?;
+            backdrop_visual.SetClip(&clip).map_err(|e| e.to_string())?;
+
+            // Layer 1 (Top): Direct2D / DirectWrite swapchain surface
+            let interop: ICompositorInterop = compositor
+                .cast()
+                .map_err(|e| format!("Cast ICompositorInterop failed: {e}"))?;
+            let sc_unk: windows::core::IUnknown = swap_chain.cast().map_err(|e| e.to_string())?;
+            let surface = interop
+                .CreateCompositionSurfaceForSwapChain(&sc_unk)
+                .map_err(|e| format!("CreateCompositionSurfaceForSwapChain failed: {e}"))?;
+            let surface_brush = compositor
+                .CreateSurfaceBrushWithSurface(&surface)
+                .map_err(|e| e.to_string())?;
+
+            let content_visual = compositor
+                .CreateSpriteVisual()
+                .map_err(|e| e.to_string())?;
+            content_visual
+                .SetBrush(&surface_brush)
+                .map_err(|e| e.to_string())?;
+            content_visual
+                .SetSize(Vector2 {
+                    X: phys_w as f32,
+                    Y: phys_h as f32,
+                })
+                .map_err(|e| e.to_string())?;
+
+            let children = root.Children().map_err(|e| e.to_string())?;
+            children
+                .InsertAtTop(&backdrop_visual)
+                .map_err(|e| e.to_string())?;
+            children
+                .InsertAtTop(&content_visual)
+                .map_err(|e| e.to_string())?;
+
+            Ok(Self {
+                compositor,
+                _target: target,
+                _root: root,
+                host_backdrop,
+                backdrop_visual,
+                clear_brush,
+                frosted_brush: None,
+                using_frosted: false,
+                clip_geom,
+                content_visual,
+                last_rect: (-1.0, -1.0, -1.0, -1.0, -1.0, -1.0),
+            })
+        }
+    }
+
+    pub fn set_frosted_mode(&mut self, frosted: bool) {
+        if self.using_frosted != frosted {
+            self.using_frosted = frosted;
+            if frosted {
+                if self.frosted_brush.is_none() {
+                    self.frosted_brush =
+                        build_blur_brush(&self.compositor, &self.host_backdrop, 18.0, 1.35).ok();
+                }
+                if let Some(ref fb) = self.frosted_brush {
+                    let _ = self.backdrop_visual.SetBrush(fb);
+                }
+            } else {
+                let _ = self.backdrop_visual.SetBrush(&self.clear_brush);
+            }
+        }
+    }
+
+    pub fn resize_surface(&self, phys_w: u32, phys_h: u32) {
+        let sz = Vector2 {
+            X: phys_w as f32,
+            Y: phys_h as f32,
+        };
+        let _ = self._root.SetSize(sz);
+        let _ = self.content_visual.SetSize(sz);
+    }
+
+    /// Synchronizes the GPU Gaussian-blurred backdrop clip to the exact morphing pill rect (240Hz!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_capsule(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        dpi_scale: f32,
+        opacity: f32,
+    ) {
+        let px = x * dpi_scale;
+        let py = y * dpi_scale;
+        let pw = (w * dpi_scale).max(1.0);
+        let ph = (h * dpi_scale).max(1.0);
+        let pr = (r * dpi_scale).min(pw * 0.5).min(ph * 0.5).max(0.0);
+        let op = opacity.clamp(0.0, 1.0);
+
+        let (lx, ly, lw, lh, lr, lo) = self.last_rect;
+        if (px - lx).abs() < 0.2
+            && (py - ly).abs() < 0.2
+            && (pw - lw).abs() < 0.2
+            && (ph - lh).abs() < 0.2
+            && (pr - lr).abs() < 0.2
+            && (op - lo).abs() < 0.005
+        {
+            return;
+        }
+        self.last_rect = (px, py, pw, ph, pr, op);
+
+        let _ = self.backdrop_visual.SetOffset(Vector3 {
+            X: px,
+            Y: py,
+            Z: 0.0,
+        });
+        let _ = self.backdrop_visual.SetSize(Vector2 { X: pw, Y: ph });
+        let _ = self.backdrop_visual.SetIsVisible(op > 0.005);
+        let _ = self.backdrop_visual.SetOpacity(op);
+        let _ = self.clip_geom.SetSize(Vector2 { X: pw, Y: ph });
+        let _ = self.clip_geom.SetCornerRadius(Vector2 { X: pr, Y: pr });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, IDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_SCALING_STRETCH,
+        DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+    #[test]
+    fn test_composition_backdrop_initializes() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("test"),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW");
+
+            let mut dev = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+            .expect("D3D11");
+            let dev = dev.unwrap();
+            let dxgi: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 200,
+                Height: 100,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let sc = dxgi.CreateSwapChainForComposition(&dev, &desc, None).unwrap();
+
+            let res = CompositionBackdrop::new(hwnd, &sc, 200, 100);
+            if let Err(ref e) = res {
+                panic!("CompositionBackdrop::new FAILED: {e}");
+            }
+            let mut b = res.unwrap();
+            b.update_capsule(10.0, 10.0, 180.0, 40.0, 20.0, 1.0, 1.0);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}

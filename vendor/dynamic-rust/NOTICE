@@ -1,0 +1,22 @@
+Rustamic (Dynamic Rust)
+Copyright (C) 2026 AndrewNg (AndrewQng)
+https://github.com/AndrewQng/DynamicRust
+
+This project is licensed under the GNU General Public License v3.0 (GPL-3.0-only).
+See the LICENSE file in the repository root for the full license text.
+
+Attribution & Derivative Work Requirements (GPLv3 Sections 5 & 7(b)):
+If you fork, clone, modify, extend, or redistribute this software (in source or
+binary form), you MUST:
+  1. Preserve this NOTICE file and all original copyright notices attributing
+     the original project to AndrewNg (AndrewQng) with a visible link to
+     https://github.com/AndrewQng/DynamicRust.
+  2. Clearly state any modifications you made and the date of those changes.
+  3. Distribute your derivative work under the same GNU GPL v3.0 license and
+     make the complete corresponding source code publicly available.
+
+Trademark & Branding Notice (GPLv3 Section 7(e)):
+The names "Rustamic", "Dynamic Rust", and the official application icon/logos
+remain the property of AndrewNg (AndrewQng). Forks or derivative builds must
+not misrepresent themselves as the official Rustamic release or impersonate
+the original publisher on the Microsoft Store or other distribution platforms.
