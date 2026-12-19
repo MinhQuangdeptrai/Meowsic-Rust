@@ -7,7 +7,7 @@ Trình nghe nhạc **Windows native** viết bằng Rust (`egui`/`eframe` + `wgp
 ## Tính năng chính
 
 - **Phát nhạc trực tuyến & cục bộ:** hỗ trợ YouTube (AAC streaming `sidx` theo từng đoạn HTTP Range), SoundCloud, TikTok và tệp nhạc trên máy (`wav`, `mp3`, `m4a`, `flac`, `ogg`).
-- **Tự động đổi profile khi YouTube trả 403/410:** mặc định dùng `VISIONOS`, tự xoay sang `ANDROID_VR` → `IOS` → `ANDROID` và nối tiếp đúng vị trí byte đang nghe.
+- **Chống ngắt quãng YouTube 403/410:** dùng `VISIONOS` kèm `visitorData` (tự retry lấy `visitorData` nếu lỗi), backoff ngắn hủy được và tự chuyển đổi giữa `Range` header ↔ `?range=s-e` khi nối tiếp giữa bài.
 - **Gợi ý & Radio thông minh:** xếp hạng theo phiên nghe, giữ mạch V-Pop, lọc trùng nghệ sĩ/kênh, học gu dài hạn/ngắn hạn cục bộ trong SQLite.
 - **Lời bài hát (Lyrics):** hỗ trợ tệp LRC, LRCLIB và dùng chung cache/nguồn lời với Rustamic (Dynamic Island).
 - **Giao diện hiện đại:** 3 chế độ **Đen / Trắng / Liquid Glass** (Acrylic/DWM mờ nền desktop, có fallback), chế độ **Cinema** với nền chuyển màu theo ảnh bìa.

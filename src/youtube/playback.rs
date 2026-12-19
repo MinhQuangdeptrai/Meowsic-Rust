@@ -9,65 +9,9 @@ use std::{
     time::Duration,
 };
 
-// Same public player profile first, with fallback profiles if YouTube rejects a URL (403/410) mid-stream.
-struct Profile {
-    name: &'static str,
-    version: &'static str,
-    client_id: &'static str,
-    agent: &'static str,
-    device_make: Option<&'static str>,
-    device_model: Option<&'static str>,
-    os_name: &'static str,
-    os_version: &'static str,
-    android_sdk: Option<u32>,
-}
-
-const PROFILES: &[Profile] = &[
-    Profile {
-        name: "VISIONOS",
-        version: "1.04",
-        client_id: "101",
-        agent: "com.google.ios.youtube/1.04 (RealityDevice17,1; U; CPU OS 26_6_0 like Mac OS X; en_US)",
-        device_make: Some("Apple"),
-        device_model: Some("RealityDevice17,1"),
-        os_name: "visionOS",
-        os_version: "26.6.0.23O770",
-        android_sdk: None,
-    },
-    Profile {
-        name: "ANDROID_VR",
-        version: "1.60.19",
-        client_id: "28",
-        agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        device_make: Some("Oculus"),
-        device_model: Some("Quest 3"),
-        os_name: "Android",
-        os_version: "12L",
-        android_sdk: Some(32),
-    },
-    Profile {
-        name: "IOS",
-        version: "20.10.4",
-        client_id: "5",
-        agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-        device_make: Some("Apple"),
-        device_model: Some("iPhone16,2"),
-        os_name: "iPhone",
-        os_version: "18.3.2.22D82",
-        android_sdk: None,
-    },
-    Profile {
-        name: "ANDROID",
-        version: "20.10.38",
-        client_id: "3",
-        agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-        device_make: None,
-        device_model: None,
-        os_name: "Android",
-        os_version: "14",
-        android_sdk: Some(34),
-    },
-];
+// Same public player profile as the PC app. Only accept a directly supplied AAC stream.
+const AGENT: &str =
+    "com.google.ios.youtube/1.04 (RealityDevice17,1; U; CPU OS 26_6_0 like Mac OS X; en_US)";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Stream {
@@ -146,7 +90,7 @@ struct AudioReader<'a> {
     cancel: &'a AtomicBool,
     id: String,
     kind: Stream,
-    profile: usize,
+    query_range: bool,
     refreshes: u8,
 }
 
@@ -168,7 +112,6 @@ fn pause_cancelable(ms: u64, cancel: &AtomicBool) -> bool {
 impl Read for AudioReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         use std::io::{Error, ErrorKind};
-        let max_retries = (PROFILES.len() + 1) as u8;
         loop {
             let err = match self.read_block(buf) {
                 Ok(n) => return Ok(n),
@@ -176,7 +119,7 @@ impl Read for AudioReader<'_> {
             };
             self.response = None;
             if self.cancel.load(Ordering::Relaxed)
-                || self.refreshes >= max_retries
+                || self.refreshes >= 4
                 || !matches!(
                     err.kind(),
                     ErrorKind::TimedOut | ErrorKind::UnexpectedEof | ErrorKind::PermissionDenied
@@ -187,32 +130,31 @@ impl Read for AudioReader<'_> {
             self.refreshes += 1;
             let denied = err.kind() == ErrorKind::PermissionDenied;
             if denied {
-                // Brief backoff so we don't hammer googlevideo.com immediately on 403/410.
-                let delay = (250 * u64::from(self.refreshes)).min(1000);
+                // Brief cancelable backoff so transient CDN 403/410 can clear.
+                let delay = match self.refreshes {
+                    1 => 300,
+                    2 => 600,
+                    3 => 1000,
+                    _ => 1500,
+                };
                 if !pause_cancelable(delay, self.cancel) {
                     return Err(Error::other("Đã hủy tải"));
                 }
+                // Try the alternative range transport (?range=s-e vs Range header).
+                self.query_range = !self.query_range;
             }
-            // Refresh a short-lived/rejected media URL, rotating player profiles on 403/410.
+            // Refresh with a brand-new VISIONOS client + visitor_id + signed URL.
             // A partial file must stay on the same rendition (matching size, itag, and lmt).
             if denied || self.refreshes >= 2 {
-                let start = if denied {
-                    (self.profile + 1) % PROFILES.len()
-                } else {
-                    self.profile
-                };
-                let same_as = (self.at > 0).then_some((&self.url, self.size));
-                match resolve_fallback(self.kind, &self.id, self.cancel, start, same_as) {
-                    Ok((client, url, size, chosen)) => {
-                        if self.at == 0 && size != self.size {
+                match resolve(self.kind, &self.id, self.cancel) {
+                    Ok((client, url, size)) => {
+                        if size != self.size || (self.at > 0 && !same_media(&self.url, &url)) {
                             return Err(Error::other("Nguồn phát đã thay đổi. Hãy chọn lại bài."));
                         }
                         self.client = client;
                         self.url = url;
-                        self.profile = chosen;
                     }
                     Err(msg) => {
-                        // Preserve original 403/410 error if fallback profiles also fail.
                         return Err(if denied { err } else { Error::other(msg) });
                     }
                 }
@@ -241,15 +183,25 @@ impl AudioReader<'_> {
         }
         if self.response.is_none() {
             let end = (self.at + 4 * 1024 * 1024).min(self.limit) - 1;
-            let response = self
-                .client
-                .get(self.url.clone())
-                .timeout(Duration::from_secs(if end - self.at < 192 * 1024 {
-                    10
-                } else {
-                    30
-                }))
-                .header("Range", format!("bytes={}-{end}", self.at))
+            let want = end + 1 - self.at;
+            let timeout = Duration::from_secs(if end - self.at < 192 * 1024 {
+                10
+            } else {
+                30
+            });
+            let mut req_url = self.url.clone();
+            let request = if self.query_range {
+                req_url
+                    .query_pairs_mut()
+                    .append_pair("range", &format!("{}-{end}", self.at));
+                self.client.get(req_url).timeout(timeout)
+            } else {
+                self.client
+                    .get(req_url)
+                    .timeout(timeout)
+                    .header("Range", format!("bytes={}-{end}", self.at))
+            };
+            let response = request
                 .send()
                 .map_err(|_| {
                     Error::new(
@@ -274,12 +226,16 @@ impl AudioReader<'_> {
                 ));
             }
             let range = format!("bytes {}-{end}/{}", self.at, self.size);
-            let partial = response.status() == 206
-                && response
-                    .headers()
-                    .get("content-range")
-                    .is_some_and(|r| r == range.as_str())
-                && response.content_length() == Some(end + 1 - self.at);
+            let partial = if self.query_range {
+                response.status() == 200 && response.content_length() == Some(want)
+            } else {
+                response.status() == 206
+                    && response
+                        .headers()
+                        .get("content-range")
+                        .is_some_and(|r| r == range.as_str())
+                    && response.content_length() == Some(want)
+            };
             let full = self.at == 0
                 && self.limit == self.size
                 && response.status() == 200
@@ -319,7 +275,7 @@ pub(crate) fn stream<'a>(
     cancel: &'a AtomicBool,
     limit: u64,
 ) -> Result<(impl Read + 'a, u64), String> {
-    let (client, url, size, profile) = resolve_fallback(kind, id, cancel, 0, None)?;
+    let (client, url, size) = resolve(kind, id, cancel)?;
     if size > limit {
         return Err(format!("Tệp vượt giới hạn {} MB", limit / 1048576));
     }
@@ -335,49 +291,15 @@ pub(crate) fn stream<'a>(
             cancel,
             id: id.into(),
             kind,
-            profile,
+            query_range: false,
             refreshes: 0,
         },
         size,
     ))
 }
-fn resolve_fallback(
-    kind: Stream,
-    id: &str,
-    cancel: &AtomicBool,
-    start: usize,
-    same_as: Option<(&Url, u64)>,
-) -> Result<(Client, Url, u64, usize), String> {
-    let mut last_err = None;
-    for offset in 0..PROFILES.len() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Đã hủy".into());
-        }
-        let idx = (start + offset) % PROFILES.len();
-        match resolve_with(kind, id, cancel, idx) {
-            Ok((client, url, size)) => {
-                if let Some((prev_url, prev_size)) = same_as
-                    && (size != prev_size || !same_media(prev_url, &url))
-                {
-                    last_err = Some("Nguồn phát đã thay đổi. Hãy chọn lại bài.".to_owned());
-                    continue;
-                }
-                return Ok((client, url, size, idx));
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| "Không lấy được thông tin phát từ YouTube".into()))
-}
-fn resolve_with(
-    kind: Stream,
-    id: &str,
-    cancel: &AtomicBool,
-    profile_idx: usize,
-) -> Result<(Client, Url, u64), String> {
-    let profile = &PROFILES[profile_idx];
+fn resolve(kind: Stream, id: &str, cancel: &AtomicBool) -> Result<(Client, Url, u64), String> {
     let client = Client::builder()
-        .user_agent(profile.agent)
+        .user_agent(AGENT)
         .https_only(true)
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(30))
@@ -400,8 +322,8 @@ fn resolve_with(
             ))
             .timeout(Duration::from_secs(12))
             .header("Content-Type", "application/json")
-            .header("X-YouTube-Client-Name", profile.client_id)
-            .header("X-YouTube-Client-Version", profile.version);
+            .header("X-YouTube-Client-Name", "101")
+            .header("X-YouTube-Client-Version", "1.04");
         if let Some(visitor) = body["context"]["client"]["visitorData"].as_str() {
             request = request.header("X-Goog-Visitor-Id", visitor);
         }
@@ -413,28 +335,19 @@ fn resolve_with(
         serde_json::from_reader(response.take(4 * 1024 * 1024))
             .map_err(|_| "Phản hồi YouTube không hợp lệ".into())
     };
-    let mut client_json = json!({
-        "clientName": profile.name,
-        "clientVersion": profile.version,
-        "hl": "vi",
-        "gl": "VN",
-        "osName": profile.os_name,
-        "osVersion": profile.os_version,
-    });
-    if let Some(make) = profile.device_make {
-        client_json["deviceMake"] = json!(make);
-    }
-    if let Some(model) = profile.device_model {
-        client_json["deviceModel"] = json!(model);
-    }
-    if let Some(sdk) = profile.android_sdk {
-        client_json["androidSdkVersion"] = json!(sdk);
-    }
-    let mut body = json!({"context":{"client":client_json}});
-    if let Ok(data) = post("visitor_id", body.clone())
-        && let Some(visitor) = data["responseContext"]["visitorData"].as_str()
-    {
-        body["context"]["client"]["visitorData"] = json!(visitor);
+    let mut body = json!({"context":{"client":{"clientName":"VISIONOS","clientVersion":"1.04","hl":"vi","gl":"VN",
+        "deviceMake":"Apple","deviceModel":"RealityDevice17,1","osName":"visionOS","osVersion":"26.6.0.23O770"}}});
+    // VISIONOS requires visitorData to avoid LOGIN_REQUIRED on music tracks; retry once if needed.
+    for attempt in 0..2 {
+        if let Ok(data) = post("visitor_id", body.clone())
+            && let Some(visitor) = data["responseContext"]["visitorData"].as_str()
+        {
+            body["context"]["client"]["visitorData"] = json!(visitor);
+            break;
+        }
+        if attempt == 0 && !pause_cancelable(200, cancel) {
+            return Err("Đã hủy".into());
+        }
     }
     body["videoId"] = json!(id);
     let (url, size) = select_media(&post("player", body)?, id, kind)?;
@@ -464,7 +377,7 @@ fn interrupted_range_resumes_at_consumed_byte() {
         size: 10,
         kind: Stream::Audio,
         id: "fixture".into(),
-        profile: 0,
+        query_range: false,
     };
     let server = std::thread::spawn(move || {
         for (at, body) in [(2, "234"), (5, "567")] {
@@ -515,18 +428,18 @@ pub(super) struct Remote {
     pub size: u64,
     kind: Stream,
     id: String,
-    profile: usize,
+    query_range: bool,
 }
 impl Remote {
     pub fn open(kind: Stream, id: &str, cancel: &AtomicBool) -> Result<Self, String> {
-        let (client, url, size, profile) = resolve_fallback(kind, id, cancel, 0, None)?;
+        let (client, url, size) = resolve(kind, id, cancel)?;
         Ok(Self {
             client,
             url,
             size,
             kind,
             id: id.to_owned(),
-            profile,
+            query_range: false,
         })
     }
     pub fn range(&mut self, start: u64, end: u64, cancel: &AtomicBool) -> std::io::Result<Vec<u8>> {
@@ -544,15 +457,15 @@ impl Remote {
             cancel,
             id: self.id.clone(),
             kind: self.kind,
-            profile: self.profile,
+            query_range: self.query_range,
             refreshes: 0,
         };
         let mut bytes = vec![0; (end - start) as usize];
         let result = reader.read_exact(&mut bytes);
-        // Always persist any refreshed URL/client/profile so the next retry doesn't reuse a rejected URL.
+        // Always persist any refreshed URL/client/transport so the next retry doesn't reuse a rejected URL.
         self.client = reader.client;
         self.url = reader.url;
-        self.profile = reader.profile;
+        self.query_range = reader.query_range;
         result?;
         Ok(bytes)
     }
